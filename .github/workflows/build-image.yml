@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       liauto_ref:
-        description: 'LiAtuoMate ref to build (branch, tag, or commit SHA)'
+        description: 'LiAutoMate ref to build (branch, tag, or commit SHA)'
         required: false
         default: 'main'
         type: string
@@ -38,9 +38,9 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  SOURCE_REPO: ${{ github.repository_owner }}/LiAtuoMate
+  SOURCE_REPO: ${{ github.repository_owner }}/LiAutoMate
   SOURCE_BRANCH: main
-  IMAGE_NAME: ${{ github.repository_owner }}/LiAtuoMate
+  IMAGE_NAME: ${{ github.repository_owner }}/LiAutoMate
   BUILD_CONTEXT: ./liauto
   DOCKERFILE: ./liauto/Dockerfile
   PACKAGE_API_OWNER: ${{ github.event.repository.owner.type == 'Organization' && 'orgs' || 'users' }}/${{ github.repository_owner }}
@@ -212,7 +212,7 @@ jobs:
       - name: Checkout build files
         uses: actions/checkout@main
 
-      - name: Checkout private source LiAtuoMate
+      - name: Checkout private source LiAutoMate
         uses: actions/checkout@main
         with:
           repository: ${{ env.SOURCE_REPO }}
