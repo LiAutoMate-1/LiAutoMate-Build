@@ -2,7 +2,8 @@ name: Build and Push Docker Image
 
 on:
   schedule:
-    - cron: '17 */2 * * *'
+    - cron: '0 12 * * *'
+
   workflow_dispatch:
     inputs:
       liauto_ref:
@@ -20,6 +21,10 @@ on:
         required: false
         default: true
         type: boolean
+
+  repository_dispatch:
+    types: [LiAutoMate-Updated]
+  
   push:
     branches:
       - main
