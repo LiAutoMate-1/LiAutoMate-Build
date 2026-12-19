@@ -1,0 +1,413 @@
+name: Build and Push Docker Image
+
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      liauto_ref:
+        description: 'LiAtuoMate ref to build (branch, tag, or commit SHA)'
+        required: false
+        default: 'main'
+        type: string
+      force_build:
+        description: 'Rebuild even if this commit was already built'
+        required: false
+        default: false
+        type: boolean
+      push_image:
+        description: 'Push image to registry'
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - 'Dockerfile'
+      - '.github/workflows/build-image.yml'
+
+concurrency:
+  group: liauto-docker-build
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  SOURCE_REPO: ${{ github.repository_owner }}/LiAtuoMate
+  SOURCE_BRANCH: main
+  IMAGE_NAME: ${{ github.repository_owner }}/LiAtuoMate
+  BUILD_CONTEXT: ./liauto
+  DOCKERFILE: ./liauto/Dockerfile
+  PACKAGE_API_OWNER: ${{ github.event.repository.owner.type == 'Organization' && 'orgs' || 'users' }}/${{ github.repository_owner }}
+
+jobs:
+  Prepare:
+    name: Prepare Environment
+    runs-on: ubuntu-latest
+    outputs:
+      image_name: ${{ steps.prepare.outputs.image_name }}
+      d_image_name: ${{ steps.prepare.outputs.d_image_name }}
+      source_sha: ${{ steps.prepare.outputs.source_sha }}
+      source_ref: ${{ steps.prepare.outputs.source_ref }}
+      should_push: ${{ steps.prepare.outputs.should_push }}
+      should_build: ${{ steps.decide.outputs.should_build }}
+    steps:
+      - name: Resolve source commit and build variables
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_REF: ${{ github.event.client_payload.ref }}
+          DISPATCH_SHA: ${{ github.event.client_payload.sha }}
+          INPUT_REF: ${{ inputs.liauto_ref }}
+          INPUT_PUSH: ${{ inputs.push_image }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_NAME=$(echo "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')
+          D_IMAGE_NAME=$(echo "$IMAGE_NAME" | cut -d'/' -f2)
+
+          REF="$SOURCE_BRANCH"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_REF" ]; then
+            REF="$INPUT_REF"
+          elif [ "$EVENT_NAME" = "repository_dispatch" ] && [ -n "$DISPATCH_REF" ]; then
+            REF="$DISPATCH_REF"
+          fi
+
+          if [ "$EVENT_NAME" = "repository_dispatch" ] && [ -n "$DISPATCH_SHA" ]; then
+            REF_VALUE="$DISPATCH_SHA"
+          else
+            REF_VALUE="$REF"
+          fi
+          SHA=$(gh api "repos/$SOURCE_REPO/commits/$REF_VALUE" --jq .sha)
+          echo "Resolved $SOURCE_REPO@$REF_VALUE -> $SHA"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PUSH" != "true" ]; then
+            SHOULD_PUSH=false
+          else
+            SHOULD_PUSH=true
+          fi
+
+          echo "$SHA" > .liauto-sha
+
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "d_image_name=$D_IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "should_push=$SHOULD_PUSH" >> "$GITHUB_OUTPUT"
+
+      - name: Restore last built source commit
+        id: cache
+        uses: actions/cache@main
+        with:
+          path: .liauto-sha
+          key: liauto-build-${{ steps.prepare.outputs.source_sha }}
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FORCE: ${{ inputs.force_build }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_FORCE" = "true" ]; }; then
+            SHOULD_BUILD=true
+          elif [ "$CACHE_HIT" = "true" ]; then
+            SHOULD_BUILD=false
+            echo "Source commit already built, skipping."
+          else
+            SHOULD_BUILD=true
+          fi
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+
+  Build-and-Push:
+    name: Build and Push ${{ matrix.platform }}
+    needs: Prepare
+    if: needs.Prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            tag_suffix: amd64
+          - platform: linux/386
+            runner: ubuntu-latest
+            tag_suffix: i386
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            tag_suffix: arm64
+          - platform: linux/arm/v7
+            runner: ubuntu-latest
+            tag_suffix: armv7
+          - platform: linux/arm/v6
+            runner: ubuntu-latest
+            tag_suffix: armv6
+          - platform: linux/ppc64le
+            runner: ubuntu-latest
+            tag_suffix: ppc64le
+          - platform: linux/riscv64
+            runner: ubuntu-latest
+            tag_suffix: riscv64
+          - platform: linux/s390x
+            runner: ubuntu-latest
+            tag_suffix: s390x
+
+    steps:
+      - name: Free Disk-Space
+        env:
+          MIN_FREE_GB: ${{ vars.MIN_FREE_GB || 80 }}
+        run: |
+          set -e
+          shopt -s nullglob
+
+          df -h /
+
+          AVAIL_GB="$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')"
+          AVAIL_GB="${AVAIL_GB:-0}"
+          if [[ "$AVAIL_GB" -ge "$MIN_FREE_GB" ]]; then
+              echo "${AVAIL_GB} GB free, no cleanup needed."
+              exit 0
+          fi
+          echo "${AVAIL_GB} GB free, removing pre-installed software..."
+
+          CANDIDATES=(
+              /usr/local/lib/android
+              /usr/local/.ghcup /opt/ghc
+              /opt/hostedtoolcache
+              /usr/share/dotnet /usr/lib/dotnet /home/runner/.dotnet
+              /usr/share/swift
+              /usr/lib/jvm
+              /usr/lib/llvm-*
+              /usr/lib/mono
+              /usr/local/share/powershell /opt/microsoft
+              /usr/local/share/chromium /usr/local/share/chromedriver-linux64 /usr/local/share/edge_driver /usr/local/share/gecko_driver
+              /opt/google /usr/lib/firefox
+              /opt/az /usr/share/az_*
+              /usr/lib/google-cloud-sdk /opt/google-cloud-sdk
+              /usr/local/aws-cli /usr/local/aws-sam-cli
+              /usr/share/rust /home/runner/.rustup /home/runner/.cargo /home/packer /etc/skel/.rustup /etc/skel/.cargo
+              /opt/pipx /opt/pipelinesagent-cache /home/linuxbrew
+              /usr/local/n /usr/local/lib/node_modules
+              /usr/share/miniconda /usr/local/julia*
+              /usr/local/share/vcpkg
+              /usr/share/kotlinc /usr/share/gradle* /usr/share/apache-maven* /usr/share/sbt /usr/lib/heroku
+              /usr/local/lib/lein /usr/local/graalvm
+              /usr/local/bin/minikube /usr/local/bin/kubectl /usr/local/bin/oc /usr/local/bin/helm
+              /usr/local/bin/packer /usr/local/bin/terraform /usr/local/bin/pulumi* /usr/local/bin/kustomize
+          )
+
+          printf '%s\0' "${CANDIDATES[@]}" | xargs -0 -r -P 8 -n 4 sudo rm -rf &
+          docker system prune -a -f >/dev/null &
+
+          wait
+          df -h /
+
+      - name: Checkout build files
+        uses: actions/checkout@main
+
+      - name: Checkout private source LiAtuoMate
+        uses: actions/checkout@main
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.Prepare.outputs.source_sha }}
+          token: ${{ secrets.PAT }}
+          path: liauto
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Docker QEMU
+        uses: docker/setup-qemu-action@master
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@master
+
+      - name: Login to Registry
+        if: needs.Prepare.outputs.should_push == 'true'
+        uses: docker/login-action@master
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.PAT }}
+
+      - name: Build and push
+        if: needs.Prepare.outputs.should_push == 'true'
+        uses: docker/build-push-action@master
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE }}
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ needs.Prepare.outputs.image_name }}:${{ needs.Prepare.outputs.source_sha }}-${{ matrix.tag_suffix }}
+          build-args: |
+            HERMES_VERSION=${{ needs.Prepare.outputs.source_sha }}
+            LIAUTO_SHA=${{ needs.Prepare.outputs.source_sha }}
+
+      - name: Build without push
+        if: needs.Prepare.outputs.should_push != 'true'
+        uses: docker/build-push-action@master
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE }}
+          platforms: ${{ matrix.platform }}
+          push: false
+          build-args: |
+            HERMES_VERSION=${{ needs.Prepare.outputs.source_sha }}
+            LIAUTO_SHA=${{ needs.Prepare.outputs.source_sha }}
+
+  Merge-and-Push:
+    name: Merge architectures and push latest
+    needs:
+      - Prepare
+      - Build-and-Push
+    runs-on: ubuntu-latest
+    if: always() && needs.Prepare.result == 'success' && needs.Prepare.outputs.should_push == 'true' && needs.Prepare.outputs.should_build == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Login to Registry
+        uses: docker/login-action@master
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.PAT }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@master
+
+      - name: Create and push manifest list
+        id: push
+        env:
+          SOURCE_SHA: ${{ needs.Prepare.outputs.source_sha }}
+        run: |
+          TAGS=("amd64" "i386" "arm64" "armv7" "armv6" "ppc64le" "riscv64" "s390x")
+          SUCCESSFUL_IMAGES=""
+          SUCCESSFUL_TAGS=""
+          for tag in "${TAGS[@]}"; do
+            IMAGE_REF="${{ env.REGISTRY }}/${{ needs.Prepare.outputs.image_name }}:${SOURCE_SHA}-$tag"
+            echo "Checking for image: $IMAGE_REF"
+            if docker buildx imagetools inspect "$IMAGE_REF" > /dev/null 2>&1; then
+              echo "Image found. Adding to merge list."
+              SUCCESSFUL_IMAGES="$SUCCESSFUL_IMAGES $IMAGE_REF"
+              SUCCESSFUL_TAGS="$SUCCESSFUL_TAGS $tag"
+            else
+              echo "Image not found for tag $tag. It may have failed to build."
+            fi
+          done
+
+          echo "SUCCESSFUL_IMAGES=$SUCCESSFUL_IMAGES" >> "$GITHUB_ENV"
+          echo "SUCCESSFUL_TAGS=$SUCCESSFUL_TAGS" >> "$GITHUB_ENV"
+
+          if [ -n "$SUCCESSFUL_IMAGES" ]; then
+            echo "Merging the following images into manifest tags: $SUCCESSFUL_IMAGES"
+            docker buildx imagetools create \
+              --tag ${{ env.REGISTRY }}/${{ needs.Prepare.outputs.image_name }}:latest \
+              --tag ${{ env.REGISTRY }}/${{ needs.Prepare.outputs.image_name }}:${SOURCE_SHA} \
+              $SUCCESSFUL_IMAGES
+          else
+            echo "No successful images found to merge."
+            exit 1
+          fi
+
+      - name: Delete Temporary Images
+        env:
+          GH_PAT: ${{ secrets.PAT }}
+          D_IMAGE_NAME: ${{ needs.Prepare.outputs.d_image_name }}
+        run: |
+          if [ -n "$SUCCESSFUL_IMAGES" ]; then
+            echo "Deleting temporary images: $SUCCESSFUL_IMAGES"
+
+            for image in $SUCCESSFUL_IMAGES; do
+              echo "Processing image: $image"
+
+              tag=$(echo "$image" | cut -d':' -f2)
+              echo "Extracting tag: $tag from image: $image"
+
+              echo "Deleting tag: $tag via API..."
+
+              VERSION_RESPONSE=$(curl -s \
+                -H "Authorization: token $GH_PAT" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/${PACKAGE_API_OWNER}/packages/container/${D_IMAGE_NAME}/versions?per_page=100")
+
+              if [ $? -eq 0 ]; then
+                VERSION_ID=$(echo "$VERSION_RESPONSE" | jq -r --arg tag "$tag" '.[] | select(((.metadata.container.tags // []) | index($tag)) != null) | .id')
+
+                if [ "$VERSION_ID" != "null" ] && [ -n "$VERSION_ID" ]; then
+                  echo "Found version ID: $VERSION_ID for tag: $tag"
+
+                  DELETE_RESPONSE=$(curl -s -X DELETE \
+                    -H "Authorization: token $GH_PAT" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/${PACKAGE_API_OWNER}/packages/container/${D_IMAGE_NAME}/versions/$VERSION_ID")
+
+                  if [ $? -eq 0 ]; then
+                    echo "Successfully deleted temporary image: $image (tag: $tag)"
+                  else
+                    echo "Failed to delete image: $image (tag: $tag). Response: $DELETE_RESPONSE"
+                  fi
+                else
+                  echo "Could not find version ID for tag: $tag"
+                fi
+              else
+                echo "Failed to get versions for image: $image. Response: $VERSION_RESPONSE"
+              fi
+            done
+
+            echo "Temporary images cleanup completed"
+          else
+            echo "No temporary images to delete (SUCCESSFUL_IMAGES is empty)"
+          fi
+
+      - name: Generate build summary
+        run: |
+          JOINED_TAGS=$(echo "$SUCCESSFUL_TAGS" | xargs)
+          JOINED_TAGS=${JOINED_TAGS// /, }
+          if [ -z "$JOINED_TAGS" ]; then
+            JOINED_TAGS="none"
+          fi
+
+          echo "### Hermes Docker Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Source Repo:** \`${{ env.SOURCE_REPO }}\` (\`${{ needs.Prepare.outputs.source_ref }}\`)" >> $GITHUB_STEP_SUMMARY
+          echo "**Source Commit:** \`${{ needs.Prepare.outputs.source_sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Successful Platforms:** \`${JOINED_TAGS}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Registry:** \`${{ env.REGISTRY }}/${{ needs.Prepare.outputs.image_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Manifest Tags:** \`latest\`, \`${{ needs.Prepare.outputs.source_sha }}\`" >> $GITHUB_STEP_SUMMARY
+
+  Summary-No-Push:
+    name: Summary Without Push
+    needs:
+      - Prepare
+      - Build-and-Push
+    runs-on: ubuntu-latest
+    if: always() && needs.Prepare.result == 'success' && needs.Prepare.outputs.should_push != 'true' && needs.Prepare.outputs.should_build == 'true'
+    steps:
+      - name: Generate build summary
+        run: |
+          echo "### Hermes Docker Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Source Repo:** \`${{ env.SOURCE_REPO }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Source Commit:** \`${{ needs.Prepare.outputs.source_sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Attempted Platforms:** \`amd64, i386, arm64, armv7, armv6, ppc64le, riscv64, s390x\`" >> $GITHUB_STEP_SUMMARY
+          echo "Manual build completed without pushing images to GHCR." >> $GITHUB_STEP_SUMMARY
+
+  Finalize:
+    name: Finalize Workflow
+    runs-on: ubuntu-latest
+    needs:
+      - Build-and-Push
+      - Merge-and-Push
+      - Summary-No-Push
+    if: always()
+    steps:
+      - name: Delete old workflow runs
+        uses: Mattraks/delete-workflow-runs@main
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 0
