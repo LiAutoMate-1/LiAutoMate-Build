@@ -246,6 +246,8 @@ jobs:
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ needs.Prepare.outputs.image_name }}:${{ needs.Prepare.outputs.source_sha }}-${{ matrix.tag_suffix }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ env.SOURCE_REPO }}
           build-args: |
             HERMES_VERSION=${{ needs.Prepare.outputs.source_sha }}
             LIAUTO_SHA=${{ needs.Prepare.outputs.source_sha }}
@@ -258,6 +260,8 @@ jobs:
           file: ${{ env.DOCKERFILE }}
           platforms: ${{ matrix.platform }}
           push: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ env.SOURCE_REPO }}
           build-args: |
             HERMES_VERSION=${{ needs.Prepare.outputs.source_sha }}
             LIAUTO_SHA=${{ needs.Prepare.outputs.source_sha }}
@@ -315,6 +319,19 @@ jobs:
           else
             echo "No successful images found to merge."
             exit 1
+          fi
+
+      - name: Verify package repository link
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+          D_IMAGE_NAME: ${{ needs.Prepare.outputs.d_image_name }}
+          EXPECTED_REPO: ${{ env.SOURCE_REPO }}
+        run: |
+          LINKED_REPO=$(gh api "${PACKAGE_API_OWNER}/packages/container/${D_IMAGE_NAME}" --jq '.repository.full_name // empty' 2>/dev/null || true)
+          if [ -n "$LINKED_REPO" ] && [ "${LINKED_REPO,,}" = "${EXPECTED_REPO,,}" ]; then
+            echo "Package is linked to $LINKED_REPO"
+          else
+            echo "::warning::Package is not linked to $EXPECTED_REPO (linked: ${LINKED_REPO:-none}). Connect the repository once on the package page."
           fi
 
       - name: Delete Temporary Images
@@ -412,7 +429,7 @@ jobs:
       - name: Delete old workflow runs
         uses: Mattraks/delete-workflow-runs@main
         with:
-          token: ${{ github.token }}
+          token: ${{ secrets.PAT }}
           repository: ${{ github.repository }}
           retain_days: 0
           keep_minimum_runs: 0
